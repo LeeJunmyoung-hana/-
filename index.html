@@ -1184,13 +1184,30 @@ var PkgPoster = (function(){
     }, 60);
   }
 
+  function triggerImgDownload(){
+    var save = $("imgSave");
+    if(save && save.href){
+      try{ save.click(); return true; }catch(e){}
+    }
+    if(state.imgData){
+      var a = document.createElement("a");
+      a.href = state.imgData;
+      a.download = state.imgName || "itinerary.png";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      return true;
+    }
+    return false;
+  }
+
   function setupShare(blob){
     var sh = $("imgShare");
     if(!sh) return;
     var can = false;
     try{
       if(blob && window.File && navigator.canShare && navigator.share){
-        var f = new File([blob], state.imgName || "일정표.png", {type: "image/png"});
+        var f = new File([blob], "package_itinerary.png", {type: "image/png"});
         can = !!navigator.canShare({files: [f]});
         if(can) state.imgFile = f;
       }
@@ -1201,12 +1218,21 @@ var PkgPoster = (function(){
   function sharePoster(){
     var f = state.imgFile;
     if(!f){ toast("공유할 이미지가 없어요"); return; }
+    var fallback = function(){
+      triggerImgDownload();
+      toast("바로 공유가 안 되는 환경이에요. 이미지를 저장했으니 카톡에서 첨부해 주세요");
+    };
     try{
       var t = (state.data && (state.data.title_main || state.data.title)) || "패키지 일정표";
       var r = navigator.share({files: [f], title: t});
-      if(r && r.catch) r.catch(function(){});
+      if(r && r.catch){
+        r.catch(function(err){
+          if(err && err.name === "AbortError") return;
+          fallback();
+        });
+      }
     }catch(e){
-      toast("공유 창을 열지 못했어요. 사진을 길게 눌러 저장해 주세요");
+      fallback();
     }
   }
 
