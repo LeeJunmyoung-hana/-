@@ -56,6 +56,47 @@ def _clean_spot(name, limit=34):
     return name
 
 
+IMG_SRC_RE = re.compile(r"<img[^>]+(?:src|data-src|data-original)=[\"']([^\"']+)[\"']", re.I)
+SKIP_IMG_WORDS = ("logo", "icon", "banner", "blank", "spacer", "loading", "/common/", "btn_")
+
+
+def _images_from_html(text, limit=3):
+    """페이지 HTML 의 og:image → 본문 사진 순으로 최대 limit 장."""
+    out, seen = [], set()
+    bad_hosts = ("facebook.com", "acecounter", "doubleclick", "google-analytics", "googletagmanager", "ad.naver.com")
+    img_ext = re.compile(r"\.(?:jpe?g|png|webp)(?:\?|$)", re.I)
+
+    def add(u, cap="", trusted=False):
+        u = _strip_tags(u)
+        low = u.lower()
+        if not low.startswith("http") or u in seen:
+            return
+        if low.endswith((".gif", ".svg")):
+            return
+        if any(h in low for h in bad_hosts):
+            return
+        if any(w in low for w in SKIP_IMG_WORDS):
+            return
+        if not trusted and not img_ext.search(low):
+            return
+        seen.add(u)
+        out.append({"url": u, "caption": cap})
+
+    body = text or ""
+    m = re.search(r'property=["\']og:image["\']\s+content=["\']([^"\']+)["\']', body, re.I)
+    if not m:
+        m = re.search(
+            r'content=["\']([^"\']+)["\'][^>]*property=["\']og:image["\']', body, re.I
+        )
+    if m:
+        add(m.group(1), trusted=True)
+    for u in IMG_SRC_RE.findall(body):
+        if len(out) >= limit:
+            break
+        add(u)
+    return out[:limit]
+
+
 def _fmt_date(iso):
     iso = str(iso or "")
     m = re.match(r"(\d{4})-(\d{2})-(\d{2})", iso)
@@ -100,6 +141,8 @@ def _common(source, name, url, code):
         "meeting_dt": None,
         "min_dep": None,
         "itinerary": [],
+        "images": [],
+        "spot_images": [],
         "fetched_note": None,
     }
 
@@ -254,6 +297,21 @@ def parse_modetour(url, budget=8.0):
             }
         )
     data["flights"] = flights
+
+    # 대표 이미지 (관광지 사진 최대 3장 — 인쇄용)
+    imgs, seen = [], set()
+    for row in det.get("representativeProduct") or []:
+        u = _strip_tags(row.get("url") or "")
+        low = u.lower()
+        if not low.startswith("http") or u in seen:
+            continue
+        if low.endswith((".gif", ".svg")):
+            continue
+        seen.add(u)
+        imgs.append({"url": u, "caption": _strip_tags(row.get("placeName") or "")})
+        if len(imgs) >= 3:
+            break
+    data["images"] = imgs
 
     tags = []
     try:
@@ -537,6 +595,19 @@ def parse_ybtour(url, budget=8.0):
         if d["city"] and (not cities or cities[-1] != d["city"]):
             cities.append(d["city"])
     data["cities"] = cities
+
+    # 대표 이미지 (최대 3장 — 인쇄용, 630×410 썸네일)
+    imgs, seen = [], set()
+    for row in props.get("goodsImage") or []:
+        u = _strip_tags(row.get("imageThum4") or row.get("imageThum3") or "")
+        low = u.lower()
+        if not low.startswith("http") or u in seen:
+            continue
+        seen.add(u)
+        imgs.append({"url": u, "caption": _strip_tags(row.get("imageNm") or "")})
+        if len(imgs) >= 3:
+            break
+    data["images"] = imgs
     return data
 
 
@@ -748,6 +819,7 @@ def parse_kyowontour(url, budget=8.0):
         if d["city"] and (not cities or cities[-1] != d["city"]):
             cities.append(d["city"])
     data["cities"] = cities
+    data["images"] = _images_from_html(text)
     return data
 
 
@@ -961,6 +1033,7 @@ def parse_verygoodtour(url, budget=8.0):
     data["cities"] = cities
     if not data["days"] and itinerary:
         data["days"] = len(itinerary)
+    data["images"] = _images_from_html(mob_text or pc_text)
     return data
 
 
@@ -1037,6 +1110,7 @@ def parse_generic(url, budget=8.0):
         data["days"] = data["days"] or len(days)
     note = "이 여행사는 자동 파싱을 지원하지 않아 페이지에서 읽을 수 있는 정보만 정리했어요. 일정 상세는 '붙여넣기'로 정리해 주세요."
     data["fetched_note"] = note
+    data["images"] = _images_from_html(text)
     return data
 
 
@@ -1060,7 +1134,10 @@ def _meals_in(lines):
     meals = {}
     for line in lines:
         for slot in ("조식", "중식", "석식"):
-            mm = re.search(slot + r"\s*[:：]?\s*(.+)", line)
+            # 같은 줄에 '조식: - 중식: 현지식' 처럼 이어 붙은 경우 다음 표기 앞에서 끊는다
+            mm = re.search(
+                slot + r"\s*[:：]?\s*(.+?)(?=\s*(?:조식|중식|석식)\s*[:：]|$)", line
+            )
             if mm and slot not in meals:
                 v = mm.group(1).strip(" -·:/")
                 if v and len(v) <= 40:

@@ -5,21 +5,29 @@
 / api/paste  : 페이지 내용 붙여넣기 정리
 / api/guide  : 고객 안내용 여행 준비사항(날씨·시차·준비물) 문구
 / api/load   : 첫 화면용 예시 목록
+/ api/export/xlsx : 정리된 일정 → A4 1장 인쇄용 엑셀 파일
+/ api/export/docx : 정리된 일정 → A4 1장 인쇄용 워드 파일
 """
 import os
 import re
 import time
 import traceback
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import requests
 from flask import Flask, jsonify, request
 
+import export_office
 import guide
 import parsers_hanatour
 import parsers_other
 
 app = Flask(__name__)
+
+# 인쇄용 파일 브랜드 색 (통합 버전 포인트 색)
+BRAND_COLOR = "#1E3A8A"
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
 DATA_DIR = os.environ.get("DATA_DIR") or os.getcwd()
 
@@ -276,6 +284,60 @@ def guide_text():
         )
     result["elapsed"] = round(time.time() - started, 2)
     return jsonify(ok=True, **result)
+
+
+def _attachment(blob, filename, mime, ascii_name):
+    """한글 파일명(filename*)과 ASCII 파일명(filename)을 함께 붙인 첨부 응답."""
+    resp = app.response_class(blob, mimetype=mime)
+    resp.headers["Content-Disposition"] = (
+        'attachment; filename="%s"; filename*=UTF-8\'\'%s' % (ascii_name, quote(filename))
+    )
+    resp.headers["Content-Length"] = str(len(blob))
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+def _export_data():
+    """요청 본문에서 정리된 상품 데이터(dict)를 꺼낸다. 없으면 (None, 오류응답)."""
+    body = request.get_json(silent=True) or {}
+    data = body.get("data")
+    if not isinstance(data, dict) or not data:
+        return None, (jsonify(ok=False, error="내보낼 일정 데이터가 없어요.", hint="일정표를 먼저 조회해 주세요."), 400)
+    return data, None
+
+
+@app.post("/api/export/xlsx")
+def export_xlsx():
+    data, err = _export_data()
+    if err:
+        return err
+    try:
+        blob = export_office.build_xlsx(data, brand_color=BRAND_COLOR)
+        if len(blob) > export_office.MAX_FILE_BYTES:  # 사진 때문에 너무 커지면 사진 없이 다시
+            blob = export_office.build_xlsx(
+                export_office.without_images(data), brand_color=BRAND_COLOR
+            )
+    except Exception:
+        traceback.print_exc()
+        return jsonify(ok=False, error="엑셀 파일을 만들지 못했어요.", hint="잠시 후 다시 시도해 주세요."), 500
+    return _attachment(blob, export_office.xlsx_filename(data), XLSX_MIME, "itinerary.xlsx")
+
+
+@app.post("/api/export/docx")
+def export_docx():
+    data, err = _export_data()
+    if err:
+        return err
+    try:
+        blob = export_office.build_docx(data, brand_color=BRAND_COLOR)
+        if len(blob) > export_office.MAX_FILE_BYTES:  # 사진 때문에 너무 커지면 사진 없이 다시
+            blob = export_office.build_docx(
+                export_office.without_images(data), brand_color=BRAND_COLOR
+            )
+    except Exception:
+        traceback.print_exc()
+        return jsonify(ok=False, error="워드 파일을 만들지 못했어요.", hint="잠시 후 다시 시도해 주세요."), 500
+    return _attachment(blob, export_office.docx_filename(data), DOCX_MIME, "itinerary.docx")
 
 
 @app.get("/")

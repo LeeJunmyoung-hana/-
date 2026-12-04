@@ -165,6 +165,11 @@
   .copy.img{color:#fff;background:linear-gradient(135deg,#7c3fd1,#4c1d95);box-shadow:0 6px 16px rgba(94,43,184,.28)}
   .copy.img:active{transform:scale(.985)}
   .copy.img[disabled]{opacity:.65;cursor:default;box-shadow:none}
+  .copy.xlsx{flex:1;font-size:13.5px;padding:13px 8px;color:#06331d;
+    background:linear-gradient(135deg,#a7f3d0,#34d399);box-shadow:0 6px 16px rgba(16,185,129,.25)}
+  .copy.docx{flex:1;font-size:13.5px;padding:13px 8px;color:#0b2545;
+    background:linear-gradient(135deg,#bfdbfe,#60a5fa);box-shadow:0 6px 16px rgba(59,130,246,.25)}
+  .copy.xlsx[disabled],.copy.docx[disabled]{opacity:.55;cursor:default;box-shadow:none}
   .imgpanel{margin-top:12px;background:var(--card);border:1px solid var(--line);border-radius:16px;box-shadow:var(--shadow);padding:14px}
   .iphead{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
   .iptitle{font-size:14px;font-weight:800;letter-spacing:-.02em}
@@ -1077,6 +1082,7 @@ var PkgPoster = (function(){
     var btn = $("copyBtn");
     if(btn){ btn.onclick = function(){ copyKakao(d, btn); }; }
     bindImageActions(d);
+    bindOfficeActions();
     loadGuide(guidePayloadFromProduct(d));
   }
 
@@ -1219,6 +1225,58 @@ var PkgPoster = (function(){
       }
     }catch(e){}
     toast("이 브라우저에서는 이미지 복사가 지원되지 않아요. ⬇️ 이미지 저장을 눌러주세요");
+  }
+
+  /* ---------- 엑셀 · 워드 인쇄용 파일 ---------- */
+  function officeFileName(d, ext){
+    var code = String((d && d.code) || "").replace(/[\\/:*?"<>|]/g, "").slice(0, 24);
+    return (code ? "패키지일정표_" + code : "패키지일정표") + "." + ext;
+  }
+
+  function bindOfficeActions(){
+    var btns = document.querySelectorAll("[data-office]");
+    for(var i = 0; i < btns.length; i++){
+      (function(b){
+        b.onclick = function(){ exportOffice(b.getAttribute("data-office"), b); };
+      })(btns[i]);
+    }
+  }
+
+  function exportOffice(kind, btn){
+    var d = state.data;
+    if(!d || !(d.itinerary || []).length){ toast("먼저 일정표를 조회해 주세요"); return; }
+    if(state.officeBusy) return;
+    state.officeBusy = true;
+    var all = document.querySelectorAll("[data-office]");
+    for(var i = 0; i < all.length; i++){ all[i].disabled = true; }
+    var label = btn.textContent;
+    btn.textContent = kind === "xlsx" ? "📊 엑셀 만드는 중…" : "📄 워드 만드는 중…";
+    fetch("api/export/" + kind, {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({data: d})
+    }).then(function(r){
+      if(!r.ok) throw new Error("HTTP " + r.status);
+      return r.blob();
+    }).then(function(blob){
+      if(!blob || !blob.size) throw new Error("empty");
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement("a");
+      a.href = url;
+      a.download = officeFileName(d, kind);
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(function(){ try{ URL.revokeObjectURL(url); }catch(e){} }, 5000);
+      toast(kind === "xlsx" ? "📊 엑셀 파일을 내려받았어요" : "📄 워드 파일을 내려받았어요");
+    }).catch(function(){
+      toast("파일을 만들지 못했어요. 잠시 후 다시 시도해 주세요");
+    }).then(function(){
+      state.officeBusy = false;
+      var all2 = document.querySelectorAll("[data-office]");
+      for(var j = 0; j < all2.length; j++){ all2[j].disabled = false; }
+      btn.textContent = label;
+    });
   }
 
   /* ---------- 고객 안내용 준비사항 ---------- */
@@ -1467,6 +1525,13 @@ var PkgPoster = (function(){
     h += '<div class="copybar">';
     h += '<button class="copy img" id="imgBtn">🖼️ 일정표 이미지 만들기</button>';
     h += '</div>';
+
+    // 엑셀 · 워드 (A4 1장 인쇄용)
+    h += '<div class="copybar">';
+    h += '<button class="copy xlsx" data-office="xlsx" id="xlsxBtn">📊 엑셀(.xlsx)</button>';
+    h += '<button class="copy docx" data-office="docx" id="docxBtn">📄 워드(.docx)</button>';
+    h += '</div>';
+    h += '<p class="iphint">A4 한 장에 맞춰 인쇄되는 파일이에요. 관광지 사진은 2~3장까지 들어가요.</p>';
 
     h += '</section>';
     return h;

@@ -91,6 +91,27 @@ def extract_codes(url):
     return pkg, ptn
 
 
+IMG_SRC_RE = re.compile(r"<img[^>]+src=[\"']([^\"']+)[\"']", re.I)
+SKIP_IMG_WORDS = ("logo", "icon", "banner", "blank", "spacer", "loading", "btn_", "/common/")
+
+
+def _img_srcs(html_text):
+    """카드 HTML 안의 사진 주소 목록(로고·아이콘·gif 제외)."""
+    out = []
+    for u in IMG_SRC_RE.findall(html_text or ""):
+        u = u.strip()
+        low = u.lower()
+        if not low.startswith("http"):
+            continue
+        if low.endswith((".gif", ".svg")):
+            continue
+        if any(w in low for w in SKIP_IMG_WORDS):
+            continue
+        if u not in out:
+            out.append(u)
+    return out
+
+
 def _strip_tags(text):
     if not text:
         return ""
@@ -311,6 +332,7 @@ def build(info, itnr, pkg, ptn):
     # ---- 일차별 일정 ------------------------------------------------------
     schd = itnr.get("schdInfoList") or []
     day_list = []
+    spot_images = []  # 일차별 관광지 사진 (인쇄용)
     prev_city = ""
     for d in schd:
         hotels, seen = [], set()
@@ -344,6 +366,9 @@ def build(info, itnr, pkg, ptn):
                     continue
                 if _ok_spot(nm):
                     spots.append(nm)
+                    if len(spot_images) < 12:
+                        for u in _img_srcs(it.get("cardCntntPc"))[:1]:
+                            spot_images.append({"day": d.get("schdDay"), "name": nm, "url": u})
                 else:
                     s2 = _soft_spot(nm)
                     if s2:
@@ -401,6 +426,30 @@ def build(info, itnr, pkg, ptn):
     title = _strip_tags(info.get("saleProdNm") or "")
     title_main = re.split(r"\s+#", title)[0].strip() or title
 
+    # ---- 사진 (인쇄용) -----------------------------------------------------
+    # 상품 대표 이미지 → 없으면 일차별 관광지 사진 순서로 최대 3장.
+    images = []
+    seen_urls = set()
+    for row in info.get("rppdCntntInfoList") or []:
+        u = (row.get("rprsProdCntntUrlAdrs") or "").strip()
+        low = u.lower()
+        if not low.startswith("http") or u in seen_urls:
+            continue
+        if low.endswith((".gif", ".svg")):
+            continue
+        seen_urls.add(u)
+        images.append({"url": u, "caption": _strip_tags(row.get("rprsProdCntntNm") or "")})
+        if len(images) >= 3:
+            break
+    if not images:
+        for s in spot_images:
+            if s["url"] in seen_urls:
+                continue
+            seen_urls.add(s["url"])
+            images.append({"url": s["url"], "caption": s.get("name") or ""})
+            if len(images) >= 3:
+                break
+
     return {
         "source": "hanatour",
         "source_name": "하나투어",
@@ -425,5 +474,7 @@ def build(info, itnr, pkg, ptn):
         "meeting_dt": meeting_dt,
         "min_dep": info.get("minDepNop"),
         "itinerary": day_list,
+        "images": images,
+        "spot_images": spot_images[:12],
         "fetched_note": None,
     }
