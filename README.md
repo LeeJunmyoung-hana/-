@@ -60,67 +60,21 @@
 
 - **엔드포인트**: `POST /api/export/xlsx`, `POST /api/export/docx` — 본문 `{"data": <파싱 결과>}`
 - **응답**: `Content-Disposition: attachment; filename="itinerary.xlsx"; filename*=UTF-8''…`(한글 파일명), 각 MIME 타입 지정
-- **엑셀**: A4 세로 · `fitToPage` + `fitToWidth=1`·`fitToHeight=1` · 여백 0.35/0.4in · 맑은 고딕 · 헤더 `#1E3A8A`. ① 상품명 ② 요약 표 ③ 관광지 사진 2~3장 ④ 일차별 표(일차 | 도시/지역 | 주요 일정 | 식사·숙박, 글자 수 기반 행 높이) ⑤ 안내문.
-- **워드**: A4(210×297mm) · 여백 10~11mm · 제목 14pt / 요약·일정 8.5pt · `w:eastAsia=맑은 고딕` · 사진 가로 3.9cm × 세로 2.6cm 한 줄.
-- **긴 일정**: 엑셀은 `fitToPage` 로 한 장에 맞춘다. 워드는 9일 이상이면 글자·사진을 자동으로 줄여(8→7pt, 사진 2.2cm) 13일까지 한 장, 그보다 길면 두 장.
-- **크기 상한**: 응답이 180KB 를 넘으면 사진을 빼고 다시 생성(백엔드 응답 한도 192KB). 5일 상품 기준 엑셀 68KB · 워드 98KB.
-- **사진 출처**: 파싱 결과의 `images` → `spot_images` 순서로 최대 3장. 2.6초 타임아웃·병렬 다운로드 후 320×214 썸네일(JPEG)로 넣는다. 실패·로고급 작은 이미지는 건너뛰고 파일은 정상 생성.
+- **디자인**: 여행사 브로슈어 톤. 상단 브랜드 컬러 바(`#1E3A8A`) + 포인트 라인(`#3B82F6`), 여행사 배지·상품코드, 상품명, 부제 → `상품 개요` 2열 카드(라벨 연한 틴트) → `여행 일정` 표. 표 선은 진한 검정 격자 대신 연한 쿨그레이(`#CBD5E1` 테두리 / `#E2E8F0`·`#EDF0F4` 내부선)만 쓰고, 섹션 제목 아래에 브랜드 굵은 구분선을 둔다. 맑은 고딕 통일.
+- **일정 구조(공통)**: 열은 `일차 | 도시/이동 | 상세 일정 | 식사` 4개. 각 일차는 **2행**으로, 주 행에 `1일차`(＋날짜)·도시·상세 일정 불릿·식사(`조:… 중:… 석:…`)를 넣고 **바로 아래 숙박 행**에 `🏨 숙박 | 호텔명(등급) · 예정 호텔`을 연한 배경(`#F1F5F9`)으로 넣는다. `일차`와 `식사` 칸은 두 행에 걸쳐 세로 병합. 호텔이 없으면 마지막 날 심야 귀국편은 `기내박`, 그 밖에는 `숙소 미정`. `1일차 호텔과 동일합니다` 같은 표기는 실제 호텔명으로 풀어서 `(1일차와 동일)`을 붙인다.
+- **사진 없음**: 관광지 사진·상품 이미지는 넣지 않는다(요청). 그만큼 행 높이·셀 여백을 넓게 쓴다. 이미지 다운로드 로직 자체가 없어 파일이 가볍다(5일 기준 엑셀 8KB · 워드 39KB).
+- **엑셀**: A4 세로 · `fitToPage` + `fitToWidth=1`·`fitToHeight=1` · 여백 0.35/0.4in · 인쇄 영역 `A1:D<마지막>` · 눈금선 숨김. 행 높이는 글자 수로 계산하고, 짧은 일정은 남는 높이를 일정 행에 나눠 A4를 고르게 채운다(목표 254mm, 아래 20mm 여유). 일차 칸은 `1일차`·`01.01(금)` 두 줄(브랜드 굵게).
+- **워드**: A4(210×297mm) · 여백 상하 10mm/좌우 11mm · 본문 폭 188mm. 헤더 밴드(브랜드 배경 + 하단 포인트 라인), 요약 표, 일정 표(폭 17/25/102/44mm) 순. `w:eastAsia=맑은 고딕`, 셀 여백 40~84dxa, 일차·식사 세로 병합은 `w:vMerge`. 손으로 만든 `tcBorders`·`shd`·`tblBorders`·`pBdr` 는 OOXML 자식 순서에 맞춰 넣는다.
+- **긴 일정**: 워드는 일정 길이에 따라 글자 크기·여백 6단계(`9.4 → 6.1pt`)와 하루 방문지 줄 수(6 → 2개)를 자동으로 줄여 **13일까지 한 장**에 담는다(9일 6.9pt·11일 6.4pt·13일 6.1pt). 그보다 길면 두 장. 엑셀은 `fitToPage` 가 한 장으로 축소한다.
+- **크기 상한**: 응답이 180KB 를 넘으면 `without_images()` 로 한 번 더 만든다(현재는 사진이 없어 실제로는 걸리지 않음).
 
-### 검증 (2026-12-05)
+### 검증 (2026-12-05, 새 디자인)
 
-- 실제 상품 파싱 결과 3건(모두투어 `110352321` · 참좋은여행 `APP5770-260720NX` · 교원투어 `AVP347261208TW01`)과 붙여넣기 데이터로 엑셀·워드 생성 → 전부 200 OK, 재열기 성공, 사진 3장.
-- 하나투어 상품 `CSP184270101KE1` 포함 4개사 데이터 모두 행 높이 합계 < 784pt(1페이지), `fitToWidth/Height=1`.
-- 깨진 이미지 URL·이미지 필드 없음 → 200 + 사진 없이 생성(fallback). 빈 본문 → 400.
-- quickjs 가짜 DOM 스모크: 결과 HTML 에 엑셀·워드 버튼 생성 → 클릭 시 해당 API 호출 + `<a download>` + 토스트.
-
-## 사용하는 공개 엔드포인트 (2026-12 확인)
-
-### 하나투어 (우선 지원)
-상품 URL: `https://www.hanatour.com/trp/pkg/CHPC0PKG0200M200?pkgCd=XXXX&ptnCd=YYYY`
-(모바일 `m.hanatour.com/trp/pkg/CHPC0PKG0200M100?...` 도 같은 코드)
-
-- `POST https://gw.hanatour.com/package/pkg/api/common/pkgcomprod/getPkgProdInfo/v1.00`
-  body `{pkgCd, inpPathCd:"DCM", smplYn:"N", coopYn:"N", ptnCd}`
-  → 상품명, 3박5일, 성인가(`adtTotlAmt`/`adtAmt`), 유류할증료(`fuelExchgAmt`), 항공구간(`pkgAirSeqList`), 쇼핑 횟수, 선택관광 여부, 포함/불포함
-- `POST https://gw.hanatour.com/package/pkg/api/common/pkgcomprod/getPkgProdItnrInfo/v1.00`
-  body `{pkgCd, ptnCd}`
-  → 일차별 `schdInfoList` (관광지 카드, 식사, 도시 이동, 일자별 예정 호텔 `htlInfoList`), 미팅 장소
-
-로그인 없이 조회되고 1초 안팎에 응답한다. (출발일별 가격 달력 `/front/package/calendar/departure-dates` 는 로그인이 필요해 쓰지 않음 → 상품의 대표 출발일 가격만 표시)
-
-### 모두투어
-상품 URL: `https://www.modetour.com/package?PNum=74672173` 또는 `/package/74672173`
-- 헤더용 키: `GET https://www.modetour.com/api/website/mode-header?domain=https://www.modetour.com/&deviceType=DVTPC`
-- `GET https://b2c-api.modetour.com/Package/GetProductDetailInfo?productNo=…`
-- `GET https://b2c-api.modetour.com/Package/GetScheduleList?productNo=…`
-- 필수 헤더 `modewebapireqheader` = base64(JSON `{WebSiteNo, CompanyNo, DeviceType, ApiKey}`)
-
-### 노랑풍선
-상품 URL: `https://prdt.ybtour.co.kr/product/detailPackage?goodsCd=AIP1132`
-- 상품 SSR: 페이지의 `__NEXT_DATA__` → 상품명/기간/항공/최저가, `query.evCd`
-- `GET https://papi.ybtour.co.kr/pkg/event/{evCd}/price` (성인가+유류할증료+제세금)
-- `GET https://papi.ybtour.co.kr/pkg/event-schedule/{evCd}/{goodsCd}` (일차별 일정, 호텔)
-- 일정 식사 정보는 API에 없어 표시하지 않음
-
-### 교원투어
-상품 URL: `https://www.kyowontour.com/goods/goodsEventDetail?tourCode=AVP347261208TW01`
-- 상품 페이지 HTML의 hidden input(`tourId`, `masterId`, `masterCode`, `tourDay`, `adultPrice`) + 이용교통 블록
-- `POST https://www.kyowontour.com/goods/tourEventTabData`
-  body `data={"menuCode":"", "tourId":…, "tourCode":…, "masterId":…, "masterCode":…, "tabId":["goodsEvtTab_2"]}`
-  → `schedule`(관광지 typeId 4, 호텔 2, 식사 3, 도시 5), `scheduleMeal`, `schAir`(항공), `meeting`
-
-### 참좋은여행
-상품 URL: `https://www.verygoodtour.com/Product/PackageDetail?PriceSeq=1&ProCode=APP5770-260720NX`
-- PC 페이지: `#product-day-N` 블록에서 일차별 일정/식사/호텔
-- 모바일 페이지(`m.verygoodtour.com`): 성인가·유류할증료·항공 시간 (PC에는 가격이 없음)
-- 두 페이지를 동시에 받아 합쳐 쓴다 (가장 느린 소스, 약 6초)
-
-### 그 외 여행사
-`og:title`, `og:description`, JSON-LD 상품 가격, 본문의 `N박N일`·가격·항공편을 읽어 **부분 정리**만 하고, 화면에 "일정 상세는 붙여넣기로" 안내를 붙인다.
-
-## 실패 시
-- 상품코드가 없으면(여행사 홈/목록) 범용 파서로 내려간다.
-- 자동 파싱이 안 되면 '내용 붙여넣기' 탭: `1일차 … 2일차 …` 구분과 `조식: 호텔식`, `숙박: OO호텔`, `A → B (기차)` 패턴을 읽어 일정표로 만든다.
+- **실제 상품**: 모두투어 `110352321`(하문 5일)·하나투어 `CSP184270101KE1`(시솽반나 5일)을 `app.test_client()` 로 조회 → 두 앱 모두 `/api/export/xlsx`·`/api/export/docx` **200 OK**.
+- **구조**: 엑셀 `ws._images=0` · A4 세로 · `fitToPage`/`fitToWidth=1`/`fitToHeight=1` · 4열 · 일차 세로 병합 = 일차 수 · `🏨 숙박` 라벨과 호텔명 기입 · 식사 `조:/중:/석:` 열. 행 높이 합계 762pt < 인쇄 가능 786pt.
+- **워드**: `inline_shapes=0`, `w:drawing` 없음, A4, 표 3개(헤더·요약·일정), 일정 표 `1+2×일차`행, `w:vMerge` 2×일차, 표 폭 188mm. `tcPr`·`pPr`·`trPr`·`tblPr` 자식 순서 검사 통과.
+- **회귀**: 9일 유럽·붙여넣기(3일)·빈 데이터·4개사 5일 상품 fixture 로도 생성 성공, 사진 0장.
+- **프론트**: `index.html` 안내 문구를 `A4 한 장에 맞춰 깔끔하게 인쇄되는 일정표 파일이에요.` 로 교체(두 앱 동일).
 
 ## 제약
 - 요청당 10초 제한 → 조회 예산 8.2초(`/api/parse`), 준비사항 예산 7.5초(`/api/guide`). 소스별 타임아웃을 나눠 잡았다.
