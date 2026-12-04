@@ -1092,15 +1092,14 @@ var PkgPoster = (function(){
       '<div class="ipbar">' +
         '<a class="copy img-save off" id="imgSave" download="일정표.png" role="button">⬇️ 이미지 저장</a>' +
         '<button class="copy img-share off" id="imgCopy">🖼️ 이미지 복사</button>' +
-        '<button class="copy img-share" id="imgShare" hidden>📤 공유(모바일)</button>' +
       '</div>' +
-      '<p class="iphint">PC는 이미지 복사 후 카톡에 Ctrl+V, 모바일은 저장 또는 공유(모바일)를 눌러주세요.</p>' +
+      '<p class="iphint">PC는 이미지 복사 후 카톡에 Ctrl+V, 모바일은 이미지 저장 후 카톡에 첨부해 주세요.</p>' +
     '</section>';
   }
 
   function bindImageActions(d){
     if(state.imgUrl){ try{ URL.revokeObjectURL(state.imgUrl); }catch(e){} }
-    state.imgData = null; state.imgBlob = null; state.imgFile = null; state.imgUrl = null; state.imgName = "";
+    state.imgData = null; state.imgBlob = null; state.imgUrl = null; state.imgName = "";
     var ib = $("imgBtn");
     if(ib){
       ib.disabled = false;
@@ -1110,8 +1109,6 @@ var PkgPoster = (function(){
     }
     var cp = $("imgCopy");
     if(cp){ cp.classList.add("off"); cp.onclick = copyPoster; }
-    var sh = $("imgShare");
-    if(sh){ sh.hidden = true; sh.onclick = sharePoster; }
     var err = $("imgErr"); if(err) err.hidden = true;
     var img = $("itineraryImg"); if(img){ img.hidden = true; img.removeAttribute("src"); }
     var save = $("imgSave");
@@ -1167,7 +1164,6 @@ var PkgPoster = (function(){
         var cp = $("imgCopy");
         if(cp && blob){ cp.classList.remove("off"); }
         if(chip){ chip.textContent = "완성 · 1080×" + cv.height + "px"; chip.className = "ipchip"; }
-        setupShare(blob);
         done = true;
       }catch(e){
         if(err) err.hidden = false;
@@ -1223,42 +1219,6 @@ var PkgPoster = (function(){
       }
     }catch(e){}
     toast("이 브라우저에서는 이미지 복사가 지원되지 않아요. ⬇️ 이미지 저장을 눌러주세요");
-  }
-
-  function setupShare(blob){
-    var sh = $("imgShare");
-    if(!sh) return;
-    var can = false;
-    var isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || "");
-    try{
-      if(isMobile && blob && window.File && navigator.canShare && navigator.share){
-        var f = new File([blob], "package_itinerary.png", {type: "image/png"});
-        can = !!navigator.canShare({files: [f]});
-        if(can) state.imgFile = f;
-      }
-    }catch(e){ can = false; }
-    sh.hidden = !can;
-  }
-
-  function sharePoster(){
-    var f = state.imgFile;
-    if(!f){ toast("공유할 이미지가 없어요"); return; }
-    var fallback = function(){
-      triggerImgDownload();
-      toast("바로 공유가 안 되는 환경이에요. 이미지를 저장했으니 카톡에서 첨부해 주세요");
-    };
-    try{
-      var t = (state.data && (state.data.title_main || state.data.title)) || "패키지 일정표";
-      var r = navigator.share({files: [f], title: t});
-      if(r && r.catch){
-        r.catch(function(err){
-          if(err && err.name === "AbortError") return;
-          fallback();
-        });
-      }
-    }catch(e){
-      fallback();
-    }
   }
 
   /* ---------- 고객 안내용 준비사항 ---------- */
