@@ -86,7 +86,12 @@ PHOTO_MAX_PX = 430               # 플레이트 가로 최대 픽셀 (44mm 인�
 PHOTO_MIN_PX = 240
 PLATE_RATIO = 0.645              # (사진 16:10 + 캡션 밴드) 세로/가로 비율
 
+_HERE = os.path.dirname(os.path.abspath(__file__))
+
+# 첫 후보는 앱 폴더에 함께 배포하는 나눔고딕(SIL OFL) — Render 처럼 시스템 한글 글꼴이
 _FONT_PATHS = (
+    os.path.join(_HERE, "assets", "NanumGothic-Regular.ttf"),
+    os.path.join(_HERE, "assets", "NanumGothic.ttf"),
     "/usr/share/fonts/pickle-hwp/NotoSansCJKkr-Regular.otf",
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJKkr-Regular.otf",
@@ -219,20 +224,32 @@ def _plate(raw, caption, px_w, quality=76):
     d = ImageDraw.Draw(canvas)
     d.line([(0, px_h), (px_w, px_h)], fill=(232, 235, 241), width=2)
 
-    text = ("▲ " + _s(caption)).strip()
+    # 캡션 = 작은 삼각형(직접 그림 — 글꼴에 ▲ 가 없어도 된다) + 관광지명
+    text = _s(caption)
     size = max(11, int(round(band * 0.50)))
     f = _caption_font(size)
-    if f is not None:
+    if f is not None and text:
         try:
+            gap = max(4, size // 3)
+            tri_w = max(5, int(size * 0.62))
+            tri_h = max(4, int(size * 0.54))
             tw = d.textlength(text, font=f)
-            while tw > px_w - 12 and size > 10:   # 넘치면 살짝 축소
+            while tri_w + gap + tw > px_w - 12 and size > 10:   # 넘치면 살짝 축소
                 size -= 1
                 f = _caption_font(size)
+                gap = max(4, size // 3)
+                tri_w = max(5, int(size * 0.62))
+                tri_h = max(4, int(size * 0.54))
                 tw = d.textlength(text, font=f)
             bb = f.getbbox(text)
             th = bb[3] - bb[1]
-            d.text(((px_w - tw) / 2.0, px_h + (band - th) / 2.0 - bb[1]),
-                   text, font=f, fill=(122, 127, 138))
+            x0 = (px_w - (tri_w + gap + tw)) / 2.0
+            cy = px_h + band / 2.0
+            d.polygon([(x0, cy + tri_h * 0.55),
+                       (x0 + tri_w, cy + tri_h * 0.55),
+                       (x0 + tri_w / 2.0, cy - tri_h * 0.55)], fill=(122, 127, 138))
+            d.text((x0 + tri_w + gap, cy - th / 2.0 - bb[1]), text, font=f,
+                   fill=(122, 127, 138))
         except Exception:
             pass
 
