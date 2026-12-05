@@ -9,7 +9,10 @@
         일차마다 주 행 바로 아래에 얇은 숙박 행(🏨 숙박 | 호텔명)을 붙인 2행 구성
 - 선은 진한 검정 격자 대신 연한 쿨그레이(#CBD5E1~#E8EBF1)만 쓰고,
   포인트 컬러 굵은 상·하단 구분선과 연한 틴트 배경으로 구분한다.
-- 관광지 사진은 넣지 않는다. 그만큼 여백·행간을 넉넉히 준다.
+- 일자별 핵심 관광지 사진: 파싱 결과의 spot_images(일차·관광지명·이미지 URL)를
+  짧은 타임아웃으로 내려받아, 캡션 밴드('▲ 관광지명')를 구워 넣은 플레이트로 만들어
+  '상세 일정' 칸(C열) 안, 일정 텍스트 아래·숙박 행 위에 1~2장 나란히 넣는다.
+  사진이 없거나 내려받기에 실패한 날은 사진 행 없이 텍스트·숙박 행만 나간다.
 
 - 엑셀: pageSetUpPr.fitToPage + fitToWidth/fitToHeight = 1 로 1페이지 맞춤
 - 워드: A4 용지(210×297mm), 여백 10~11mm, 일정 길이에 따라 글자 크기를 줄여
@@ -18,8 +21,22 @@
 from __future__ import annotations
 
 import io
+import ipaddress
 import math
+import os
 import re
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlparse
+
+import requests
+
+try:  # 사진 삽입에 Pillow 가 필요하다 — 없으면 사진 없이 만든다.
+    from PIL import Image, ImageDraw, ImageFont
+    from PIL import ImageOps
+    _PIL_OK = True
+except Exception:  # pragma: no cover
+    Image = ImageDraw = ImageFont = ImageOps = None
+    _PIL_OK = False
 
 FONT = "맑은 고딕"
 
@@ -54,6 +71,283 @@ THEMES = {
 NO_MEAL = ("", "-", "없음", "불포함", "미포함", "x", "X")
 
 
+# ---------------------------------------------------------------- 사진 플레이트
+# 플레이트 = 사진(16:10) + 아래 얇은 흰 밴드의 '▲ 관광지명' 캡션.
+# 엑셀에서는 한 셀 안에 사진 두 장의 캡션을 각각 다른 위치에 글자로 둘 수 없으므로
+# 캡션을 그림에 구워 넣어 엑셀·워드 두 파일의 모양을 똑같이 맞춘다.
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+PHOTO_TIMEOUT = (2.5, 3.5)       # 연결·응답 타임아웃(초) — 넘기면 그 사진은 건너뛴다
+PHOTO_DEADLINE = 5.5             # 사진 내려받기 전체 시간 예산(초, 요청 10초 제한 안쪽)
+PHOTO_BUDGET_BYTES = 105_000     # 파일 하나에 넣는 사진 전체 용량(응답 192KB 안쪽 유지)
+PHOTO_MAX_PX = 430               # 플레이트 가로 최대 픽셀 (44mm 인쇄 시 약 250dpi)
+PHOTO_MIN_PX = 240
+PLATE_RATIO = 0.645              # (사진 16:10 + 캡션 밴드) 세로/가로 비율
+
+_FONT_PATHS = (
+    "/usr/share/fonts/pickle-hwp/NotoSansCJKkr-Regular.otf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJKkr-Regular.otf",
+    "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/truetype/nanum/NanumGothic.ttf",
+    "/usr/share/fonts/truetype/nanum/NanumBarunGothic.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+    "C:/Windows/Fonts/malgun.ttf",
+)
+_font_cache = {}
+_raw_cache = {}      # url → 원본 이미지 바이트 (워커 프로세스 안에서 재사용)
+_plate_cache = {}    # (url, px, quality) → 플레이트 JPEG 바이트
+
+
+def _caption_font(size):
+    key = int(size)
+    if key in _font_cache:
+        return _font_cache[key]
+    f = None
+    for path in _FONT_PATHS:
+        try:
+            if path and os.path.exists(path):
+                f = ImageFont.truetype(path, key)
+                break
+        except Exception:
+            continue
+    if f is None:
+        try:
+            f = ImageFont.load_default()
+        except Exception:
+            f = None
+    _font_cache[key] = f
+    return f
+
+
+def _is_public_http(url):
+    """http(s) + 공인 주소만 (내부망 주소로 요청하지 않게)."""
+    try:
+        p = urlparse(_s(url))
+        if p.scheme not in ("http", "https"):
+            return False
+        host = (p.hostname or "").strip().lower()
+        if not host or host == "localhost" or host.endswith(".local"):
+            return False
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved:
+                return False
+        except ValueError:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+def _day_no(value):
+    m = re.search(r"\d+", _s(value))
+    return int(m.group()) if m else 0
+
+
+def _photo_candidates(data, per_day=2, limit=12):
+    """spot_images → {일차: [{'name','url'}, …]} (URL 중복 제거, 일차별 최대 per_day장)."""
+    groups = {}
+    seen = set()
+    items = [x for x in (data.get("spot_images") or []) if isinstance(x, dict)]
+    for it in items:
+        url = _s(it.get("url"))
+        if not url or url in seen or not _is_public_http(url):
+            continue
+        day = _day_no(it.get("day"))
+        if day <= 0:
+            continue
+        bucket = groups.setdefault(day, [])
+        if len(bucket) >= per_day:
+            continue
+        seen.add(url)
+        bucket.append({"name": _s(it.get("name")) or "", "url": url})
+        if sum(len(v) for v in groups.values()) >= limit:
+            break
+    return dict(sorted(groups.items()))
+
+
+def _download(url):
+    if url in _raw_cache:
+        return _raw_cache[url]
+    try:
+        r = requests.get(
+            url,
+            headers={"User-Agent": UA, "Accept": "image/*,*/*;q=0.8"},
+            timeout=PHOTO_TIMEOUT,
+        )
+        if r.status_code >= 400:
+            return None
+        raw = r.content or b""
+        if not raw or len(raw) > 6_000_000:
+            return None
+        if len(_raw_cache) > 40:          # 워커가 오래 살아도 메모리가 커지지 않게
+            _raw_cache.clear()
+        _raw_cache[url] = raw
+        return raw
+    except Exception:
+        return None
+
+
+def _plate(raw, caption, px_w, quality=76):
+    """사진을 16:10으로 크롭하고 아래 캡션 밴드를 붙인 플레이트 JPEG 바이트."""
+    px_w = max(PHOTO_MIN_PX, int(px_w))
+    px_h = int(round(px_w * 0.625))
+    band = max(18, int(round(px_w * 0.068)))
+    im = Image.open(io.BytesIO(raw))
+    im.load()
+    if im.width < 120 or im.height < 80:      # 로고·아이콘 같은 작은 그림은 쓰지 않는다
+        return None
+    im = im.convert("RGB")
+    target = px_w / float(px_h)
+    w, h = im.size
+    if w / float(h) > target:                 # 가로가 남음 → 좌우 크롭
+        nw = int(round(h * target))
+        x0 = max(0, (w - nw) // 2)
+        im = im.crop((x0, 0, x0 + nw, h))
+    else:                                     # 세로가 남음 → 가운데 크롭
+        nh = int(round(w / target))
+        y0 = max(0, (h - nh) // 2)
+        im = im.crop((0, y0, w, y0 + nh))
+    im = im.resize((px_w, px_h), Image.LANCZOS)
+
+    canvas = Image.new("RGB", (px_w, px_h + band), (255, 255, 255))
+    canvas.paste(im, (0, 0))
+    d = ImageDraw.Draw(canvas)
+    d.line([(0, px_h), (px_w, px_h)], fill=(232, 235, 241), width=2)
+
+    text = ("▲ " + _s(caption)).strip()
+    size = max(11, int(round(band * 0.50)))
+    f = _caption_font(size)
+    if f is not None:
+        try:
+            tw = d.textlength(text, font=f)
+            while tw > px_w - 12 and size > 10:   # 넘치면 살짝 축소
+                size -= 1
+                f = _caption_font(size)
+                tw = d.textlength(text, font=f)
+            bb = f.getbbox(text)
+            th = bb[3] - bb[1]
+            d.text(((px_w - tw) / 2.0, px_h + (band - th) / 2.0 - bb[1]),
+                   text, font=f, fill=(122, 127, 138))
+        except Exception:
+            pass
+
+    buf = io.BytesIO()
+    canvas.save(buf, "JPEG", quality=int(quality), optimize=True)
+    return buf.getvalue()
+
+
+def _fit_plate(url, caption, max_bytes, scale=1.0):
+    """한 장을 용량 예산(max_bytes)에 맞춰 만든다. 맞출 수 없으면 None."""
+    key = (url, round(scale, 2), max_bytes)
+    if key in _plate_cache:
+        return _plate_cache[key]
+    raw = _download(url)
+    if not raw:
+        return None
+    px = int(PHOTO_MAX_PX * max(0.6, min(1.0, scale)))
+    q = 76
+    last = None
+    for _ in range(4):
+        try:
+            blob = _plate(raw, caption, px, q)
+        except Exception:
+            return None
+        if not blob:
+            return None
+        last = blob
+        if len(blob) <= max_bytes:
+            if len(_plate_cache) > 120:
+                _plate_cache.clear()
+            _plate_cache[key] = blob
+            return blob
+        px = int(px * 0.82)
+        q = max(58, q - 8)
+    if last and len(last) <= max_bytes * 1.4:
+        return last
+    return None
+
+
+def collect_photos(data, per_day=2, scale=1.0, budget=PHOTO_BUDGET_BYTES):
+    """일차별 핵심 관광지 사진 → {일차: [플레이트 바이트, …]}.
+
+    사진이 없거나 내려받기에 실패하면 빈 dict — 파일 생성은 항상 성공한다.
+    """
+    if not _PIL_OK or not isinstance(data, dict):
+        return {}
+    try:
+        groups = _photo_candidates(data, per_day=per_day)
+    except Exception:
+        return {}
+    total = sum(len(v) for v in groups.values())
+    if not total:
+        return {}
+
+    per = max(9_000, int(budget / float(total)))
+    urls = [it["url"] for v in groups.values() for it in v]
+
+    # 병렬로 내려받되 전체 시간 예산(PHOTO_DEADLINE)을 넘기면 남은 사진은 건너뛴다
+    raws = {}
+    try:
+        with ThreadPoolExecutor(max_workers=min(6, len(urls))) as ex:
+            futures = {ex.submit(_download, u): u for u in urls}
+            import time as _time
+            end = _time.time() + PHOTO_DEADLINE
+            for fut, u in futures.items():
+                left = max(0.05, end - _time.time())
+                try:
+                    raws[u] = fut.result(timeout=left)
+                except Exception:
+                    raws[u] = None
+    except Exception:
+        pass
+
+    out = {}
+    for day, items in groups.items():
+        plates = []
+        for it in items:
+            if not raws.get(it["url"]):
+                continue
+            blob = _fit_plate(it["url"], it["name"], per, scale)
+            if blob:
+                plates.append(blob)
+        if plates:
+            out[day] = plates
+    return out
+
+
+def _attach_photos(days, photos):
+    """일차별 일정 dict 에 photos(플레이트 바이트 목록)를 붙인다."""
+    for idx, d in enumerate(days):
+        d["photos"] = list((photos or {}).get(idx + 1, []))
+    return days
+
+
+def _thin_photos(photos, step=1):
+    """일차를 step 간격으로 솎아 낸 사진 묶음 (긴 일정에서 용량·높이를 줄일 때)."""
+    if not photos or step <= 1:
+        return dict(photos or {})
+    keys = sorted(photos)[::step]
+    return {d: photos[d] for d in keys}
+
+
+def _photo_geom(n_days):
+    """(일차별 최대 장수, 인쇄 가로 cm) — 일수가 길수록 작고 적게."""
+    if n_days >= 9:
+        return 1, 3.7
+    if n_days >= 6:
+        return 1, 4.4
+    return 2, 4.7
+
+
+def _photo_h_mm(width_cm):
+    return width_cm * 10.0 * PLATE_RATIO + 1.8
+
+
 # ---------------------------------------------------------------- 값 정리
 def _s(v):
     return "" if v is None else str(v).strip()
@@ -81,6 +375,75 @@ def _lines(text, width_units):
     for part in text.split("\n"):
         n += max(1, math.ceil(_disp_len(part) / max(8, width_units)))
     return n
+
+
+# ---- 글자 폭 실측 (한글 글꼴로 줄 수를 재어 엑셀 행 높이를 정확히 잡는다) ----
+_MEASURE = {"font": None, "tried": False}
+_MEASURE_SCALE = 6      # 1pt → 6px 로 재서 정밀도 확보
+_MEASURE_PAD = 6
+
+
+def _measure_font():
+    if _MEASURE["tried"]:
+        return _MEASURE["font"]
+    _MEASURE["tried"] = True
+    if not _PIL_OK:
+        return None
+    for path in _FONT_PATHS:
+        if not path or path.endswith("DejaVuSans.ttf"):   # 라틴 전용 글꼴은 한글 폭이 틀린다
+            continue
+        try:
+            if os.path.exists(path):
+                _MEASURE["font"] = ImageFont.truetype(path, 100)
+                break
+        except Exception:
+            continue
+    return _MEASURE["font"]
+
+
+def _text_px(text, pt):
+    f = _measure_font()
+    if f is None:
+        return None
+    try:
+        return f.getlength(str(text)) * (pt * _MEASURE_SCALE / 100.0)
+    except Exception:
+        return None
+
+
+def _n_lines(text, width_cm, pt):
+    """셀 폭(width_cm) 안에서 이 글이 몇 줄이 되는지 — 글꼴 폭 실측(없으면 근사)."""
+    if text is None or text == "":
+        return 1
+    total = 0
+    limit = width_cm * (72 / 2.54) * _MEASURE_SCALE - _MEASURE_PAD
+    for para in str(text).split("\n"):
+        if _text_px(para, pt) is None:
+            total += _lines(para, width_cm * (72 / 2.54) / max(0.1, pt * 0.5))
+            continue
+        words = para.split(" ")
+        line, n = "", 1
+        for w in words:
+            trial = (line + " " + w) if line else w
+            if _text_px(trial, pt) <= limit:
+                line = trial
+                continue
+            if line:
+                n += 1
+                line = w
+            while _text_px(line, pt) > limit and len(line) > 1:   # 한 단어가 폭을 넘으면 쪼갠다
+                cut = len(line) - 1
+                while cut > 1 and _text_px(line[:cut], pt) > limit:
+                    cut -= 1
+                n += 1
+                line = line[cut:]
+        total += n
+    return max(1, total)
+
+
+def _h_pt(text, width_cm, pt, line_factor=1.32, pad=4.0):
+    """줄 수 × 줄 높이 + 여백 (pt)."""
+    return _n_lines(text, width_cm, pt) * pt * line_factor + pad
 
 
 def _short_date(text):
@@ -348,10 +711,28 @@ def _xl_border(left=None, right=None, top=None, bottom=None):
     return Border(left=left, right=right, top=top, bottom=bottom)
 
 
-def build_xlsx(data, brand_color="#5E2BB8", brand_name="패키지 일정표", accent_color=None):
+XL_COLS = {"A": 10.4, "B": 16.5, "C": 57.0, "D": 26.0}
+XL_TARGET_PT = 852.0       # 인쇄 배율이 0.9 이상 되도록 잡는 표 전체 높이(약 30cm)
+
+
+def _xl_cm(units):
+    """openpyxl 열 폭(글자 수) → cm (기본 글꼴 9pt 기준 근사)."""
+    return (units * 7 + 5) / 96.0 * 2.54
+
+
+def _tier(base, k):
+    return round(base - k * 0.4, 2)
+
+
+def build_xlsx(data, brand_color="#5E2BB8", brand_name="패키지 일정표", accent_color=None,
+               photo_scale=1.0, photo_per_day=None):
     """A4 1페이지 맞춤 인쇄용 .xlsx 바이트."""
     from openpyxl import Workbook
+    from openpyxl.drawing.image import Image as XLImage
+    from openpyxl.drawing.spreadsheet_drawing import AnchorMarker, OneCellAnchor
+    from openpyxl.drawing.xdr import XDRPositiveSize2D
     from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils.units import cm_to_EMU
     from openpyxl.worksheet.page import PageMargins
     from openpyxl.worksheet.properties import PageSetupProperties
 
@@ -367,11 +748,92 @@ def build_xlsx(data, brand_color="#5E2BB8", brand_name="패키지 일정표", ac
     except Exception:
         pass
 
-    widths = {"A": 10.4, "B": 16.5, "C": 57.0, "D": 26.0}
-    for col, w in widths.items():
+    for col, w in XL_COLS.items():
         ws.column_dimensions[col].width = w
 
-    fill = lambda h: PatternFill("solid", fgColor=h)  # noqa: E731
+    W_A, W_B, W_C, W_D = (_xl_cm(XL_COLS[k]) for k in "ABCD")
+
+    # ── 일정 + 일자별 사진 (사진은 일수가 길면 1장·작게, 그래도 넘치면 빼고 1페이지 유지)
+    n_days = len([d for d in (_day_rows(data, 6))])
+    days_all = _day_rows(data, _spot_cap(n_days))     # 긴 일정은 방문지를 줄여 한 장 유지
+    per_day, photo_w_cm = _photo_geom(n_days)
+    if photo_per_day:
+        per_day = max(1, min(per_day, int(photo_per_day)))
+    photos = {}
+    if n_days and (data.get("spot_images") or []):
+        try:
+            photos = collect_photos(data, per_day=per_day, scale=photo_scale)
+        except Exception:
+            photos = {}
+    dl = _attach_photos([dict(d) for d in days_all], photos)
+    rows = [r for r in _summary_rows(data) if not r[0].startswith("여행사")]
+
+    title_text = _title(data, brand_name)
+    subtitle = _s(data.get("subtitle"))
+    if len(subtitle) > 150:
+        subtitle = subtitle[:148] + "…"
+    note = _note(data)
+    _full_w = W_A + W_B + W_C + W_D
+    _title_h = max(27.0, _lines(title_text, 44) * 24 + 6)
+    _sub_h = max(14.0, _h_pt(subtitle, _full_w - 0.6, 8.5, 1.25, 3)) if subtitle else 0.0
+    _note_h = max(13.0, _lines(note, 100) * 10 + 5)
+
+    def plan(k, days, pw=photo_w_cm):
+        S = {
+            "body": _tier(8.5, k), "meal": _tier(7.8, k), "city": _tier(8.2, k),
+            "hotel": _tier(7.8, k), "day": _tier(9.2, k), "summary": _tier(8.8, k),
+            "label": _tier(8.0, k),
+        }
+        heights = []
+        for d in days:
+            has = bool(d.get("photos"))
+            main = max(
+                _h_pt(d["detail"], W_C - 0.45, S["body"], 1.30, 7.0),
+                _h_pt(d["meals"], W_D - 0.40, S["meal"], 1.30, 7.0),
+                _h_pt(d["city"], W_B - 0.30, S["city"], 1.24, 6.0),
+                24.0,
+            )
+            hotel = max(15.0, _h_pt(d["hotel"], W_C - 0.45, S["hotel"], 1.28, 7.0))
+            photo = (pw * PLATE_RATIO + 0.20) * 28.3465 if has else 0.0
+            heights.append((main, photo, hotel))
+        summ = [max(15.0, _h_pt(v, W_C + W_D - 0.5, S["summary"], 1.28, 6.0))
+                for _, v, _ in rows]
+        total = (7.5 + 15 + _title_h + _sub_h + 4 + 16 + sum(summ) + 6 + 16 + 19
+                 + sum(m + p + h for m, p, h in heights) + 5 + _note_h)
+        return S, heights, summ, total
+
+    # 사진을 넣어도 한 장을 넘으면 사진을 작게 → 일차를 솎아 내고(2·3·4일 간격) → 사진 없이.
+    S, heights, summ, total = None, [], [], 0.0
+    pw = photo_w_cm
+    picks = ([(photo_w_cm, st) for st in (1, 2, 3, 4)] +
+             [(photo_w_cm * f, st) for f in (0.82, 0.68) for st in (1, 2, 3, 4)])
+    for cw, step in picks:
+        cand = _thin_photos(photos, step)
+        if not cand:
+            continue
+        dl_ = _attach_photos([dict(d) for d in days_all], cand)
+        for k in range(0, 7):
+            S_, heights_, summ_, total_ = plan(k, dl_, cw)
+            if total_ <= XL_TARGET_PT:
+                break
+        if total_ <= XL_TARGET_PT:
+            pw, dl, S, heights, summ, total = cw, dl_, S_, heights_, summ_, total_
+            break
+    if S is None:
+        pw = photo_w_cm
+        dl = _attach_photos([dict(d) for d in days_all], {})
+        for k in range(0, 7):
+            S, heights, summ, total = plan(k, dl, pw)
+            if total <= XL_TARGET_PT:
+                break
+
+    # 남는 높이는 일정 주 행에 조금씩 나눠 페이지를 고르게 채운다
+    spare = max(0.0, XL_TARGET_PT - total)
+    bonus = min(12.0, spare / max(1, len(heights)))
+
+    def fill(h):
+        return PatternFill("solid", fgColor=h)
+
     fill_brand, fill_accent = fill(brand), fill(accent)
     fill_tint, fill_soft = fill(T["tint"]), fill(T["soft"])
     frame, line, hair = (
@@ -381,7 +843,6 @@ def build_xlsx(data, brand_color="#5E2BB8", brand_name="패키지 일정표", ac
     )
 
     def put(row, col, value=None, font=None, align=None, bg=None, border=None, span=None):
-        """셀 하나(+병합)를 그리고, 병합 범위 전체에 서식·테두리를 채운다."""
         c1, c2 = col, (span or col)
         if c2 > c1:
             ws.merge_cells(start_row=row, start_column=c1, end_row=row, end_column=c2)
@@ -400,7 +861,7 @@ def build_xlsx(data, brand_color="#5E2BB8", brand_name="패키지 일정표", ac
         return ws.cell(row=row, column=col)
 
     center = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    top = Alignment(horizontal="left", vertical="top", wrap_text=True, indent=1)
+    left_mid = Alignment(horizontal="left", vertical="center", wrap_text=True, indent=1)
 
     title_font = Font(name=FONT, size=17, bold=True, color=brand)
     sub_font = Font(name=FONT, size=8.5, color=T["ink3"])
@@ -408,21 +869,20 @@ def build_xlsx(data, brand_color="#5E2BB8", brand_name="패키지 일정표", ac
     code_font = Font(name=FONT, size=7.5, color=T["ink3"])
     sec_font = Font(name=FONT, size=9.5, bold=True, color=T["ink"])
     sec_r_font = Font(name=FONT, size=7.5, color=T["ink3"])
-    label_font = Font(name=FONT, size=8, bold=True, color=brand)
-    value_font = Font(name=FONT, size=8.8, color=T["ink2"])
+    label_font = Font(name=FONT, size=S["label"], bold=True, color=brand)
+    value_font = Font(name=FONT, size=S["summary"], color=T["ink2"])
     price_font = Font(name=FONT, size=10.5, bold=True, color=brand)
     head_font = Font(name=FONT, size=8.2, bold=True, color="FFFFFF")
-    day_font = Font(name=FONT, size=8.8, bold=True, color=brand)
-    city_font = Font(name=FONT, size=8.4, color=T["ink2"])
-    body_font = Font(name=FONT, size=8.6, color=T["ink2"])
-    meal_font = Font(name=FONT, size=7.8, color=T["ink3"])
+    day_font = Font(name=FONT, size=S["day"], bold=True, color=brand)
+    city_font = Font(name=FONT, size=S["city"], bold=True, color=T["ink2"])
+    body_font = Font(name=FONT, size=S["body"], color=T["ink2"])
+    meal_font = Font(name=FONT, size=S["meal"], color=T["ink3"])
     hotel_label_font = Font(name=FONT, size=7.4, bold=True, color=brand)
-    hotel_font = Font(name=FONT, size=7.8, color=T["ink2"])
+    hotel_font = Font(name=FONT, size=S["hotel"], color=T["ink2"])
 
-    r = 1
-    ncols = 4
+    r, ncols = 1, 4
 
-    # ① 상단 브랜드 바 + 포인트 라인
+    # ① 브랜드 바 + 포인트 라인
     put(r, 1, bg=fill_brand, span=ncols)
     ws.row_dimensions[r].height = 5
     r += 1
@@ -433,10 +893,9 @@ def build_xlsx(data, brand_color="#5E2BB8", brand_name="패키지 일정표", ac
     # ② 여행사 배지 + 상품코드
     agency = _agency(data) or brand_name
     put(r, 1, agency, band_font, Alignment(horizontal="center", vertical="center"), fill_brand)
-    code = _s(data.get("code"))
     meta = []
-    if code:
-        meta.append("상품코드 " + code)
+    if _s(data.get("code")):
+        meta.append("상품코드 " + _s(data.get("code")))
     if _s(data.get("fetched_at")):
         meta.append(_s(data.get("fetched_at")) + " 조회")
     put(r, 2, " · ".join(meta), code_font,
@@ -445,22 +904,18 @@ def build_xlsx(data, brand_color="#5E2BB8", brand_name="패키지 일정표", ac
     r += 1
 
     # ③ 상품명 + 부제
-    title_text = _title(data, brand_name)
     put(r, 1, title_text, title_font,
         Alignment(horizontal="left", vertical="center", wrap_text=True, indent=1), span=ncols)
-    ws.row_dimensions[r].height = max(27, _lines(title_text, 44) * 24 + 6)
+    ws.row_dimensions[r].height = _title_h
     r += 1
 
-    subtitle = _s(data.get("subtitle"))
-    if len(subtitle) > 150:
-        subtitle = subtitle[:148] + "…"
     if subtitle:
         put(r, 1, subtitle, sub_font,
             Alignment(horizontal="left", vertical="center", wrap_text=True, indent=1), span=ncols)
-        ws.row_dimensions[r].height = max(14, _lines(subtitle, 78) * 12 + 3)
+        ws.row_dimensions[r].height = _sub_h
         r += 1
 
-    # ④ 요약 섹션
+    # ④ 상품 개요
     ws.row_dimensions[r].height = 4
     r += 1
     cities = [c for c in (_s(x) for x in (data.get("cities") or [])) if c]
@@ -472,29 +927,26 @@ def build_xlsx(data, brand_color="#5E2BB8", brand_name="패키지 일정표", ac
     ws.row_dimensions[r].height = 16
     r += 1
 
-    rows = _summary_rows(data)
-    for label, value, emph in rows:
+    for (label, value, emph), hgt in zip(rows, summ):
         put(r, 1, label, label_font,
             Alignment(horizontal="left", vertical="center", wrap_text=True, indent=1),
             bg=fill_tint, border=_xl_border(bottom=hair), span=2)
         put(r, 3, value, price_font if emph else value_font,
             Alignment(horizontal="left", vertical="center", wrap_text=True, indent=1),
             border=_xl_border(bottom=hair), span=4)
-        ws.row_dimensions[r].height = max(17, _lines(value, 72) * (14.5 if emph else 12.6) + 5)
+        ws.row_dimensions[r].height = hgt
         r += 1
     if rows:
-        # 요약 블록 위·아래 옅은 괘선으로 카드처럼 마무리
         for cc in range(1, ncols + 1):
             c = ws.cell(row=r - len(rows), column=cc)
             c.border = _xl_border(top=_xl_side("thin", T["line"]), bottom=c.border.bottom)
 
-    # ⑤ 여행 일정 섹션
+    # ⑤ 여행 일정
     ws.row_dimensions[r].height = 6
     r += 1
-    days = _day_rows(data)
     put(r, 1, "여행 일정", sec_font, Alignment(horizontal="left", vertical="bottom"),
         border=_xl_border(bottom=_xl_side("medium", brand)))
-    put(r, 2, _duration(days, data), sec_r_font,
+    put(r, 2, _duration(dl, data), sec_r_font,
         Alignment(horizontal="right", vertical="bottom"),
         border=_xl_border(bottom=_xl_side("medium", T["line"])), span=4)
     ws.row_dimensions[r].height = 16
@@ -503,92 +955,101 @@ def build_xlsx(data, brand_color="#5E2BB8", brand_name="패키지 일정표", ac
     # 표 머리
     for i, head in enumerate(("일차", "도시 / 이동", "상세 일정", "식사"), start=1):
         put(r, i, head, head_font, center, bg=fill_brand,
-            border=_xl_border(left=frame if i == 1 else line, right=frame if i == ncols else line,
+            border=_xl_border(left=frame if i == 1 else line,
+                              right=frame if i == ncols else line,
                               top=frame, bottom=frame))
     ws.row_dimensions[r].height = 19
     r += 1
 
-    main_rows = []
-    for idx, d in enumerate(days):
-        first, lastd = idx == 0, idx == len(days) - 1
-        rm, rh = r, r + 1
-        main_rows.append(rm)
-        ws.row_dimensions[rm].height = max(
-            30,
-            _lines(d["detail"], 52) * 12.6 + 9,
-            _lines(d["meals"], 17) * 12.6 + 9,
-            _lines(d["city"], 14) * 12.6 + 9,
-        )
-        ws.row_dimensions[rh].height = max(15, _lines(d["hotel"], 70) * 12 + 6)
+    for idx, (d, (mh, ph, hh)) in enumerate(zip(dl, heights)):
+        first, lastd = idx == 0, idx == len(dl) - 1
+        has_photo = bool(d.get("photos"))
+        rm = r
+        rp = r + 1 if has_photo else None
+        rh = r + (2 if has_photo else 1)
 
-        # 업무 행: 일차(세로 병합) | 도시/이동 | 상세 일정 | 식사(세로 병합)
-        for cc in range(1, ncols + 1):
-            cell = ws.cell(row=rm, column=cc)
-            cell.border = _xl_border(
-                left=frame if cc == 1 else line,
-                right=frame if cc == ncols else line,
-                top=frame if first else line,
-                bottom=hair,
-            )
-        for cc in range(1, ncols + 1):
-            cell = ws.cell(row=rh, column=cc)
-            cell.border = _xl_border(
-                left=frame if cc == 1 else line,
-                right=frame if cc == ncols else line,
-                top=hair,
-                bottom=frame if lastd else line,
-            )
+        ws.row_dimensions[rm].height = round(mh + bonus, 1)
+        if has_photo:
+            ws.row_dimensions[rp].height = round(ph, 1)
+        ws.row_dimensions[rh].height = round(hh, 1)
 
+        for rr in range(rm, rh + 1):
+            for cc in range(1, ncols + 1):
+                cell = ws.cell(row=rr, column=cc)
+                cell.border = _xl_border(
+                    left=frame if cc == 1 else line,
+                    right=frame if cc == ncols else line,
+                    top=frame if (first and rr == rm) else hair,
+                    bottom=frame if (lastd and rr == rh) else hair,
+                )
+
+        # 세로 병합: 일차·식사는 주 행~숙박 행, 도시/이동은 주 행~사진 행
         ws.merge_cells(start_row=rm, start_column=1, end_row=rh, end_column=1)
         ws.merge_cells(start_row=rm, start_column=4, end_row=rh, end_column=4)
+        if has_photo:
+            ws.merge_cells(start_row=rm, start_column=2, end_row=rp, end_column=2)
 
-        # 일차 셀: 1일차 / 01.01(금) 두 줄
         head_text = d["head"] + ("\n" + d["date"] if d["date"] else "")
         put(rm, 1, head_text, day_font,
             Alignment(horizontal="center", vertical="center", wrap_text=True), bg=fill_soft)
-        put(rm, 2, d["city"], city_font, top)
-        put(rm, 3, d["detail"], body_font, top)
+        put(rm, 2, d["city"] or "–", city_font, center)
+        put(rm, 3, d["detail"], body_font, left_mid)
         put(rm, 4, d["meals"] or "–", meal_font,
             Alignment(horizontal="center", vertical="center", wrap_text=True), bg=fill_soft)
+
+        # 사진 행: C열 안에만 1~2장, 가운데 정렬
+        if has_photo:
+            ws.cell(row=rp, column=3).alignment = center
+            photos_day = d["photos"]
+            n = len(photos_day)
+            total_w = pw * n + 0.50 * (n - 1)
+            x = max(0.0, (W_C - total_w) / 2.0)
+            plate_h_cm = pw * PLATE_RATIO
+            for i, blob in enumerate(photos_day):
+                try:
+                    img = XLImage(io.BytesIO(blob))
+                except Exception:
+                    continue
+                img.anchor = OneCellAnchor(
+                    _from=AnchorMarker(
+                        col=2,
+                        colOff=cm_to_EMU(x + i * (pw + 0.50)),
+                        row=rp - 1,
+                        rowOff=cm_to_EMU(0.10),
+                    ),
+                    ext=XDRPositiveSize2D(cm_to_EMU(pw), cm_to_EMU(plate_h_cm)),
+                )
+                ws.add_image(img)
+
         put(rh, 2, "🏨 숙박", hotel_label_font,
             Alignment(horizontal="center", vertical="center"), bg=fill_soft)
-        put(rh, 3, d["hotel"], hotel_font,
-            Alignment(horizontal="left", vertical="center", wrap_text=True, indent=1), bg=fill_soft)
-        r += 2
+        put(rh, 3, d["hotel"], hotel_font, left_mid, bg=fill_soft)
 
-    if not days:
-        put(r, 1, "일차별 일정이 없습니다.", body_font, top, span=ncols,
+        r = rh + 1
+
+    if not dl:
+        put(r, 1, "일차별 일정이 없습니다.", body_font, left_mid, span=ncols,
             border=_xl_border(top=line, bottom=line, left=frame, right=frame))
         ws.row_dimensions[r].height = 26
         r += 1
-    elif main_rows:
-        # 남는 페이지 높이를 일정 행에 조금씩 나눠 A4를 고르게 채운다
-        used = sum(ws.row_dimensions[x].height or 15 for x in range(1, r))
-        spare = max(0.0, 742.0 - used)
-        bonus = min(13.0, spare / len(main_rows))
-        if bonus > 0.5:
-            for x in main_rows:
-                ws.row_dimensions[x].height += bonus
 
     # ⑥ 하단 안내
     ws.row_dimensions[r].height = 5
     r += 1
-    put(r, 1, _note(data), Font(name=FONT, size=7, color="8A8F9C"),
+    put(r, 1, note, Font(name=FONT, size=7, color="8A8F9C"),
         Alignment(horizontal="left", vertical="center", wrap_text=True),
         border=_xl_border(top=_xl_side("thin", T["line"])), span=ncols)
-    ws.row_dimensions[r].height = max(13, _lines(_note(data), 100) * 10 + 5)
+    ws.row_dimensions[r].height = _note_h
     last = r
 
-    # 인쇄 설정: A4 세로 · 가로/세로 1페이지 맞춤 · 좁은 여백
     ws.print_area = "A1:D%d" % last
     ws.page_setup.paperSize = ws.PAPERSIZE_A4
     ws.page_setup.orientation = ws.ORIENTATION_PORTRAIT
     ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True)
     ws.page_setup.fitToWidth = 1
     ws.page_setup.fitToHeight = 1
-    ws.page_margins = PageMargins(
-        left=0.35, right=0.35, top=0.4, bottom=0.4, header=0.2, footer=0.2
-    )
+    ws.page_margins = PageMargins(left=0.35, right=0.35, top=0.4, bottom=0.4,
+                                  header=0.2, footer=0.2)
     ws.print_options.horizontalCentered = True
     ws.sheet_view.showGridLines = False
 
@@ -780,6 +1241,64 @@ def _para_rule(paragraph, color, size=8):
     )
 
 
+def _docx_photos(cell, plates, width_mm):
+    """상세 일정 칸(C열) 안에 일자별 사진을 1~2장 나란히, 가운데 정렬로 넣는다."""
+    from docx.enum.table import WD_ALIGN_VERTICAL
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Mm, Pt
+
+    cell.vertical_alignment = WD_ALIGN_VERTICAL.TOP
+    lead = cell.paragraphs[0]
+    lead.paragraph_format.space_before = Pt(1.2)
+    lead.paragraph_format.space_after = Pt(0)
+    lead.paragraph_format.line_spacing = Pt(1)
+    _run(lead, "", 1)
+
+    plates = [p for p in (plates or []) if p]
+    n = len(plates)
+    if not n:
+        return
+    gap = 4.0
+    if n > 1:
+        pcols, pwidths, slots = 3, [width_mm, gap, width_mm], (0, 2)
+    else:
+        pcols, pwidths, slots = 1, [width_mm], (0,)
+
+    nt = cell.add_table(rows=1, cols=pcols)
+    nt.autofit = False
+    _fit_widths(nt, pwidths)
+    _set_borders(nt, {})
+    _cell_margins(nt, top=0, bottom=0, left=0, right=0)
+    jc = OxmlElement("w:jc")
+    jc.set(qn("w:val"), "center")
+    tbl_w = nt._tbl.tblPr.find(qn("w:tblW"))
+    if tbl_w is not None:                     # 스키마 순서: tblW 다음에 jc
+        tbl_w.addnext(jc)
+    else:
+        nt._tbl.tblPr.insert(0, jc)
+
+    for blob, ci in zip(plates, slots):
+        c = nt.rows[0].cells[ci]
+        c.vertical_alignment = WD_ALIGN_VERTICAL.TOP
+        cp = c.paragraphs[0]
+        cp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        cp.paragraph_format.space_before = Pt(0)
+        cp.paragraph_format.space_after = Pt(0)
+        cp.paragraph_format.line_spacing = 1.0
+        try:
+            cp.add_run().add_picture(io.BytesIO(blob), width=Mm(width_mm))
+        except Exception:
+            pass
+
+    tail = cell.add_paragraph()
+    tail.paragraph_format.space_before = Pt(0)
+    tail.paragraph_format.space_after = Pt(0)
+    tail.paragraph_format.line_spacing = Pt(1)
+    _run(tail, "", 1)
+
+
 def _gap(doc, pt=3.0):
     from docx.shared import Pt
 
@@ -837,7 +1356,17 @@ def _row_mm(d, S):
     return main + max(4.8, _block_mm(d["hotel"], 96, S["hotel"], S["space"], 1.6))
 
 
-def _est_height_mm(data, days, S):
+def _main_mm(d, S):
+    """한 일차 주 행 중 '숙박 행을 뺀' 내용 높이(가장 높은 칸 기준)."""
+    return max(
+        _block_mm(d["detail"], 100, S["body"], S["space"], 2.0),
+        _block_mm(d["meals"], 40, S["small"], S["space"], 1.6),
+        _block_mm(d["city"], 23, S["small"], S["space"], 1.6),
+        6.0,
+    )
+
+
+def _est_height_mm(data, days, S, photo_mm=0.0):
     """A4 한 장(277mm)에 들어가는지 어림 — 글자 크기 단계 선택용."""
     usable = 188.0
     h = 0.0
@@ -851,17 +1380,19 @@ def _est_height_mm(data, days, S):
     h += 5.0 + 7.0 + 6.4                            # 간격 + 일정 머리 + 표 머리
     for d in days:
         h += _row_mm(d, S)
+        if d.get("photos"):                         # 사진 행
+            h += photo_mm * PLATE_RATIO + 1.8
     h += _block_mm(_note(data), usable - 4, 7.0, S["space"], 1.5) + 5.0
     return h
 
 
-def _pick_sizes(data, days_all, width_ok=262.0):
+def _pick_sizes(data, days_all, width_ok=262.0, photos=None, photo_mm=0.0):
     """한 장에 들어가는 가장 넉넉한 단계를 고른다."""
     n = len(days_all)
     cap = _spot_cap(n)
-    days = _day_rows(data, cap)
+    days = _attach_photos(_day_rows(data, cap), photos or {})
     for S in DOCX_TIERS:
-        if _est_height_mm(data, days, S) <= width_ok:
+        if _est_height_mm(data, days, S, photo_mm) <= width_ok:
             return S, cap
     return DOCX_TIERS[-1], cap
 
@@ -881,7 +1412,8 @@ def _tier_index(n_days):
     return 0 if n_days <= 8 else (1 if n_days <= 10 else (2 if n_days <= 12 else 3))
 
 
-def build_docx(data, brand_color="#5E2BB8", brand_name="패키지 일정표", accent_color=None):
+def build_docx(data, brand_color="#5E2BB8", brand_name="패키지 일정표", accent_color=None,
+               photo_scale=1.0, photo_per_day=None):
     """A4 한 장에 맞춘 인쇄용 .docx 바이트."""
     from docx import Document
     from docx.enum.table import WD_ALIGN_VERTICAL, WD_ROW_HEIGHT_RULE
@@ -895,8 +1427,42 @@ def build_docx(data, brand_color="#5E2BB8", brand_name="패키지 일정표", ac
     brand, accent = T["brand"], T["accent"]
 
     days_all = _day_rows(data, 6)
-    S, cap = _pick_sizes(data, days_all)
-    days = _day_rows(data, cap)
+    n_days = len(days_all)
+
+    # ── 일자별 핵심 관광지 사진: 일수가 길면 1장·작게, 그래도 넘치면 사진을 줄인다
+    per_day, photo_w_mm = _photo_geom(n_days)
+    photo_w_mm *= 10.0
+    if photo_per_day:
+        per_day = max(1, min(per_day, int(photo_per_day)))
+    if n_days <= 8 and per_day > 1:
+        photo_w_mm = min(photo_w_mm, 44.0)          # C열(102mm)에 두 장 + 간격이 들어가게
+    photos = {}
+    if n_days and (data.get("spot_images") or []):
+        try:
+            photos = collect_photos(data, per_day=per_day, scale=photo_scale)
+        except Exception:
+            photos = {}
+
+    # 사진을 넣어도 한 장을 넘으면 사진을 작게 → 일차를 솎아 내고(2·3·4일 간격) → 사진 없이.
+    base_w = photo_w_mm
+    picks = ([(base_w, step) for step in (1, 2, 3, 4)] +
+             [(base_w * f, step) for f in (0.85, 0.7) for step in (1, 2, 3, 4)])
+    S = cap = None
+    days = None
+    for photo_w_mm, step in picks:
+        cand = _thin_photos(photos, step)
+        if not cand:
+            continue
+        S_, cap_ = _pick_sizes(data, days_all, photos=cand, photo_mm=photo_w_mm)
+        days_ = _attach_photos(_day_rows(data, cap_), cand)
+        if _est_height_mm(data, days_, S_, photo_w_mm) <= 273.0:
+            S, cap, days, photos = S_, cap_, days_, cand
+            break
+    if days is None:
+        photos = {}
+        photo_w_mm = base_w
+        S, cap = _pick_sizes(data, days_all, photos={}, photo_mm=photo_w_mm)
+        days = _attach_photos(_day_rows(data, cap), {})
 
     doc = Document()
 
@@ -1019,13 +1585,33 @@ def build_docx(data, brand_color="#5E2BB8", brand_name="패키지 일정표", ac
     # ③ 여행 일정 — 일차별 2행(주 행 + 숙박 행)
     section(doc, "여행 일정", _duration(days, data))
 
-    # 짧은 일정은 남는 페이지 높이만큼 행을 넓혀 A4를 고르게 채운다
-    # (254mm 를 목표로 두어 아래 20mm 남짓은 여유로 남긴다)
-    est = _est_height_mm(data, days, S)
-    table_est = sum(_row_mm(d, S) for d in days) or 1.0
+    # 행 높이: 내용 기준으로 잡고, 남는 높이는 비중있게 나눠 A4를 고르게 채운다
+    # (사진 행이 있는 날은 사진 바로 위가 비지 않게 보너스를 작게 준다)
+    photo_row_mm = photo_w_mm * PLATE_RATIO + 1.8
+    est = _est_height_mm(data, days, S, photo_w_mm)
+    photo_total = sum(photo_row_mm for d in days if d.get("photos"))
+    need = [_main_mm(d, S) for d in days]
+    hotel_h = [_row_mm(d, S) - _main_mm(d, S) for d in days]
+    table_est = (sum(need) + sum(hotel_h) + photo_total) or 1.0
     overhead = max(0.0, est - table_est)
-    per_day = (254.0 - overhead) / max(1, len(days))
-    main_h = min(42.0, max(0.0, per_day - 4.8)) if days else 0.0
+    extra = 254.0 - overhead - photo_total - sum(hotel_h) - sum(need)
+    add = [0.0] * len(days)
+    if extra > 0 and days:
+        photo_days = [i for i, d in enumerate(days) if d.get("photos")]
+        plain_days = [i for i, d in enumerate(days) if not d.get("photos")]
+        pool = extra
+        for i in photo_days:                    # 사진 있는 날은 살짝만
+            give = min(3.0, pool / max(1, len(photo_days)))
+            add[i] = give
+            pool -= give
+        targets = plain_days or photo_days
+        if targets and pool > 0:
+            per = pool / len(targets)
+            for i in targets:
+                add[i] += min(42.0 - need[i], per)
+
+    def _main_h(i):
+        return min(42.0, max(6.0, need[i] + add[i])) if days else 0.0
 
     w = [17, 25, 102, 44]
     t2 = doc.add_table(rows=0, cols=4)
@@ -1049,20 +1635,32 @@ def build_docx(data, brand_color="#5E2BB8", brand_name="패키지 일정표", ac
     el.set(qn("w:val"), "true")
     trpr.append(el)
 
-    for d in days:
+    for idx_d, d in enumerate(days):
+        has_photo = bool(d.get("photos"))
         rm = t2.add_row()
+        rp = t2.add_row() if has_photo else None     # 사진 행 (상세 일정 칸 안)
         rh = t2.add_row()
-        rm.height = Mm(main_h)
+        rm.height = Mm(_main_h(idx_d))
         rm.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
+        if has_photo:
+            rp.height = Mm(photo_row_mm)
+            rp.height_rule = WD_ROW_HEIGHT_RULE.EXACTLY
         rh.height = Mm(4.8)
         rh.height_rule = WD_ROW_HEIGHT_RULE.AT_LEAST
 
-        # 세로 병합 뒤에 내용을 넣어 빈 문단이 끼지 않게 한다
-        head_cell = rm.cells[0].merge(rh.cells[0])
-        meal_cell = rm.cells[3].merge(rh.cells[3])
+        # 세로 병합: 일차·식사는 주 행~숙박 행, 도시/이동은 주 행~사진 행
+        head_cell = rm.cells[0].merge(rp.cells[0] if has_photo else rh.cells[0])
+        if has_photo:
+            head_cell = head_cell.merge(rh.cells[0])
+        meal_cell = rm.cells[3].merge(rp.cells[3] if has_photo else rh.cells[3])
+        if has_photo:
+            meal_cell = meal_cell.merge(rh.cells[3])
+        if has_photo:
+            city_cell = rm.cells[1].merge(rp.cells[1])
+        else:
+            city_cell = rm.cells[1]
 
         # 주 행
-        city_cell = rm.cells[1]
         detail_cell = rm.cells[2]
         city_cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
         detail_cell.vertical_alignment = WD_ALIGN_VERTICAL.TOP
@@ -1078,9 +1676,15 @@ def build_docx(data, brand_color="#5E2BB8", brand_name="패키지 일정표", ac
             dp.paragraph_format.space_after = Pt(0)
             dp.paragraph_format.line_spacing = 1.0
             _run(dp, d["date"], S.get("date", S["small"] - 1.0), False, T["ink3"])
-        _cell_text(city_cell, d["city"], S["small"], False, T["ink2"], center=True, line=1.1)
+        _cell_text(city_cell, d["city"] or "–", S["small"], False, T["ink2"], center=True,
+                   line=1.1)
         _cell_text(detail_cell, d["detail"], S["body"], False, T["ink2"], line=S["space"])
-        _cell_text(meal_cell, d["meals"] or "–", S["small"], False, T["ink3"], center=True, line=1.1)
+        _cell_text(meal_cell, d["meals"] or "–", S["small"], False, T["ink3"], center=True,
+                   line=1.1)
+
+        # 사진 행 — C열(상세 일정) 폭 안에서만, 텍스트 아래·숙박 행 위에 1~2장
+        if has_photo:
+            _docx_photos(rp.cells[2], d["photos"], photo_w_mm)
 
         # 숙박 행 — 도시~상세 일정 칸에 🏨 숙박 | 호텔명
         hl = rh.cells[1]
@@ -1125,7 +1729,7 @@ MAX_FILE_BYTES = 180_000  # 미니앱 백엔드 응답 한도(192KB) 안쪽으�
 
 
 def without_images(data):
-    """사진 관련 키만 빈 값으로 (사진을 넣지 않으므로 사실상 그대로 돌려준다)."""
+    """사진 관련 키만 빈 값으로 — 사진이 용량을 넘길 때 사진 없는 판본을 만든다."""
     sparse = dict(data or {})
     sparse["images"] = []
     sparse["spot_images"] = []

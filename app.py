@@ -313,7 +313,9 @@ def export_xlsx():
         return err
     try:
         blob = export_office.build_xlsx(data, brand_color=BRAND_COLOR)
-        if len(blob) > export_office.MAX_FILE_BYTES:  # 사진 때문에 너무 커지면 사진 없이 다시
+        if len(blob) > export_office.MAX_FILE_BYTES:  # 사진 때문에 커지면 작은 사진으로 다시
+            blob = export_office.build_xlsx(data, brand_color=BRAND_COLOR, photo_scale=0.78)
+        if len(blob) > export_office.MAX_FILE_BYTES:  # 그래도 커지면 사진 없이
             blob = export_office.build_xlsx(
                 export_office.without_images(data), brand_color=BRAND_COLOR
             )
@@ -330,7 +332,9 @@ def export_docx():
         return err
     try:
         blob = export_office.build_docx(data, brand_color=BRAND_COLOR)
-        if len(blob) > export_office.MAX_FILE_BYTES:  # 사진 때문에 너무 커지면 사진 없이 다시
+        if len(blob) > export_office.MAX_FILE_BYTES:  # 사진 때문에 커지면 작은 사진으로 다시
+            blob = export_office.build_docx(data, brand_color=BRAND_COLOR, photo_scale=0.78)
+        if len(blob) > export_office.MAX_FILE_BYTES:  # 그래도 커지면 사진 없이
             blob = export_office.build_docx(
                 export_office.without_images(data), brand_color=BRAND_COLOR
             )
